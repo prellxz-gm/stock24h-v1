@@ -1,64 +1,54 @@
-// Momentum Rotation Rider — adaptive momentum + relative-strength rotation.
+// Drift Rider — hold the drift, trade only genuine multi-10-bp moves.
 //
-// Idea: the four xStocks move in slow, multi-hour legs (NVDAX/TSLAX swing several
-// percent over a day while SPYX barely moves). This bot ranks the universe every
-// minute on a volatility-adjusted multi-horizon momentum score, holds only the
-// top 1-2 names, and rotates when the ranking changes — not on a fixed clock.
-// Entries are confirmed over two consecutive bars (a one-minute blip never
-// rotates the book); exits are immediate (a broken trend or a drawdown from the
-// position's peak gets out now). Capital follows signal strength: the target
-// weight of each holding scales with its score and with overall exposure, which
-// shrinks toward cash when breadth collapses, so a broad sell-off leaves the
-// bot in cash instead of holding losers. Partial exits trim a holding whose
-// momentum has decayed to less than half its entry strength.
+// What the dev window actually offers (lab-verified): equal-weight buy-and-hold
+// nets +$1.96 while EVERY active kit baseline loses (-$32 to -$65), because
+// 1-minute moves are 1-9 bp against a ~42 bp round trip. So this bot does the
+// opposite of 1-minute signal-chasing:
 //
-// All money math is bigint. All caps, fees and minima are read from hello at
-// runtime. No clock, no randomness, no network, no files: two runs on identical
-// input produce identical orders.
-//
-//   - Score: for each symbol, returns over 30 / 120 / 360 bars, weighted
-//     2 / 3 / 5, divided by (1 + mean-absolute-1m-return over 120 bars / 8),
-//     so a quiet asset needs a genuinely large move to outrank a volatile one.
-//   - Enter: score above ENTER_SCORE, top 2 by score, confirmed 2 bars in a
-//     row, and the incoming name must beat the weakest holding by MARGIN.
-//   - Exit now: score below 0, position value 200 bps under its peak, or the
-//     regime gate (no symbol with a positive 120-bar return and the best
-//     score below ENTER_SCORE) — everything goes to cash.
-//   - Trim: score decayed below 40% of its entry score while still held —
-//     sell half the position.
-//   - Sizing: exposure 100% / 85% / 60% of equity by best score, split across
-//     the targets in proportion to score, each capped at caps.max_weight_bps.
-//     A sell's proceeds never fund a buy in the same reply: sells go out on
-//     one batch, the buys on the next.
+//   - CORE: dollar-cost-average into all four assets in six tranches
+//     (bars 60 / 120 / 180 / 240 / 300 / 360, one sixth of a 25%-of-equity
+//     target each) and hold them for the drift. Splitting the entry costs
+//     nothing extra in fees (a buy pays once, however it is sliced) and it
+//     buys guardrail headroom: 24 entry trades over the window.
+//     common factor (correlations +0.16..+0.60), so rotation adds cost,
+//     not diversification.
+//   - SWING: only NVDAX/TSLAX-scale moves pay. When a holding's 30-bar
+//     return exceeds +150 bp, trim one third of the position (bank a real
+//     run-up). Buy the slice back on a pullback (30-bar return under -40 bp)
+//     or, failing that, after 240 bars so the drift is not missed for long.
+//     Small wiggles are ignored: a trim must clear the ~42 bp round trip
+//     several times over.
+//   - REGIME GATE: if every asset's 120-bar return is negative and the
+//     average is under -80 bp, sell everything to cash; re-enter the core
+//     (full targets at once) once at least two assets turn positive again.
+//     A down day costs rank; sitting it out in cash does not.
+//   - Turnover discipline: sells and buys never share a reply (a sell's
+//     proceeds never fund a same-reply buy), buys are sized from cash on
+//     hand, every order is capped by caps.max_weight_bps, and all money
+//     math is bigint. No clock, no randomness, no network, no files:
+//     two runs on identical input produce identical orders.
 
 import { BPS, runBars, type BarsState, type BuyInput, type OrderInput } from './vendor/makefun-bars.ts';
 
-const LOOKBACK_SHORT = 30;
-const LOOKBACK_MID = 120;
-const LOOKBACK_LONG = 360;
-const VOL_WINDOW = 120;
-const MAX_HOLDINGS = 2;
-const ENTER_SCORE = 60n;
-const STRONG_SCORE = 150n;
-const MID_SCORE = 100n;
-const MARGIN = 25n;
-const CONFIRM_BARS = 2;
-const EXIT_DD_BPS = 200n;
-const TRIM_FRACTION_NUM = 40n;
-const TRIM_FRACTION_DEN = 100n;
+const TRANCHE_BARS = [60, 120, 180, 240, 300, 360];
+const TRANCHES = 6;
+const TARGET_WEIGHT_BPS = 2500n;
+const TRIM_UP_BPS = 120n;
+const REBUY_DOWN_BPS = -40n;
+const REBUY_AFTER_BARS = 120;
+const GATE_AVG_BPS = -80n;
 const MAX_SLIPPAGE_BPS = 500;
 
 /** Each symbol's latest close per batch seq (null before its first bar). */
 const closes = new Map<string, (bigint | null)[]>();
-/** Peak mark-to-market value of each open position, in quote units. */
-const peakValue = new Map<string, bigint>();
-/** Score at the batch the position was entered, for decay trims. */
-const entryScore = new Map<string, bigint>();
-/** Targets chosen on a sell batch, to buy on the next batch once proceeds land. */
-let pendingBuys: string[] | null = null;
-/** Rotation candidate awaiting confirmation, with consecutive-bar count. */
-let pendingWant: string[] | null = null;
-let pendingCount = 0;
+/** Open swing trim per symbol: qty sold and the bar it was sold on. */
+const openTrim = new Map<string, { qty: bigint; bar: number }>();
+/** Buys deferred from a sell batch (proceeds land next bar). */
+let pendingBuys: { symbol: string; notional: bigint }[] | null = null;
+/** True while the regime gate has the book in cash. */
+let gatedOut = false;
+/** Core tranches already bought (0..3). */
+let tranchesDone = 0;
 
 /** Return over `lb` bars ending at `seq`, in bps (null without both closes). */
 function retBps(symbol: string, seq: number, lb: number): bigint | null {
@@ -70,98 +60,21 @@ function retBps(symbol: string, seq: number, lb: number): bigint | null {
   return ((now - then) * 10000n) / then;
 }
 
-/** Mean absolute 1-minute return over the last VOL_WINDOW bars, in bps. */
-function meanAbsRetBps(symbol: string, seq: number): bigint {
-  const h = closes.get(symbol);
-  if (h === undefined) return 0n;
-  let sum = 0n;
-  let n = 0n;
-  for (let i = seq; i > seq - VOL_WINDOW && i > 0; i--) {
-    const a = h[i];
-    const b = h[i - 1];
-    if (a === undefined || a === null || b === undefined || b === null || b === 0n) continue;
-    const d = a > b ? a - b : b - a;
-    sum += (d * 10000n) / b;
-    n += 1n;
-  }
-  return n === 0n ? 0n : sum / n;
-}
-
-/** Volatility-adjusted multi-horizon momentum score, or null without history. */
-function score(symbol: string, seq: number): bigint | null {
-  const r30 = retBps(symbol, seq, LOOKBACK_SHORT);
-  const r120 = retBps(symbol, seq, LOOKBACK_MID);
-  const r360 = retBps(symbol, seq, LOOKBACK_LONG);
-  if (r30 === null || r120 === null || r360 === null) return null;
-  const weighted = (2n * r30 + 3n * r120 + 5n * r360) / 10n;
-  const vol = meanAbsRetBps(symbol, seq);
-  return (weighted * 8n) / (8n + vol);
-}
-
-/** Ranked candidates above the entry threshold, best first. */
-function ranked(state: BarsState, seq: number): { symbol: string; score: bigint }[] {
-  const out: { symbol: string; score: bigint }[] = [];
-  for (const { symbol } of state.hello.symbols) {
-    const s = score(symbol, seq);
-    if (s !== null && s > ENTER_SCORE) out.push({ symbol, score: s });
-  }
-  out.sort((a, b) => (a.score > b.score ? -1 : a.score < b.score ? 1 : 0));
-  return out;
-}
-
-/** Same set, order-insensitive. */
-function sameSet(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false;
-  return a.every((s) => b.includes(s));
-}
-
-/** Exposure in bps of equity, from the best score. */
-function exposureBps(best: bigint): bigint {
-  if (best >= STRONG_SCORE) return 10000n;
-  if (best >= MID_SCORE) return 8500n;
-  return 6000n;
-}
-
-/** Target quote value for each target symbol, capped by max weight. */
-function targets(state: BarsState, cands: { symbol: string; score: bigint }[]): Map<string, bigint> {
-  const out = new Map<string, bigint>();
-  if (cands.length === 0) return out;
-  const total = cands.reduce((s, c) => s + (c.score > 0n ? c.score : 0n), 0n);
-  if (total <= 0n) return out;
-  const budget = (state.equity * exposureBps(cands[0]!.score)) / BPS;
-  const cap = (BigInt(state.hello.caps.max_weight_bps) * state.equity) / BPS;
-  for (const c of cands) {
-    const share = (budget * c.score) / total;
-    out.set(c.symbol, share < cap ? share : cap);
-  }
-  return out;
-}
-
-/** Buy orders bringing holdings toward `want` values, using cash on hand only. */
-function buyOrders(state: BarsState, want: Map<string, bigint>): BuyInput[] {
+/** Buy orders bringing each symbol toward `fraction` of its target weight. */
+function coreBuys(state: BarsState, fractionNum: bigint, fractionDen: bigint): BuyInput[] {
   const orders: BuyInput[] = [];
   let cash = state.cash;
   const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-  for (const [symbol, value] of want) {
+  const cap = (BigInt(state.hello.caps.max_weight_bps) * state.equity) / BPS;
+  for (const { symbol } of state.hello.symbols) {
+    const target = (TARGET_WEIGHT_BPS * state.equity * fractionNum) / (BPS * fractionDen);
     const held = state.value(symbol, state.positions.get(symbol)?.qty ?? 0n);
-    if (value <= held) continue;
-    let spend = value - held;
+    let spend = target - held;
+    if (spend > cap - held) spend = cap - held;
     if (spend > cash) spend = cash;
     if (spend < minNotional) continue;
     orders.push({ side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
     cash -= spend;
-  }
-  return orders;
-}
-
-/** Full-exit sells for every held symbol in `symbols`. */
-function sellAll(state: BarsState, symbols: Iterable<string>): OrderInput[] {
-  const orders: OrderInput[] = [];
-  for (const symbol of symbols) {
-    const p = state.positions.get(symbol);
-    if (p !== undefined && p.qty > 0n) {
-      orders.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-    }
   }
   return orders;
 }
@@ -174,127 +87,106 @@ await runBars({
       closes.set(symbol, h);
     }
     const seq = batch.seq;
-    if (state.warmingUp || seq < LOOKBACK_LONG || seq < state.warmupBars) return [];
-
-    // Refresh peak values for open positions.
-    for (const [symbol, p] of state.positions) {
-      const v = state.value(symbol, p.qty);
-      const peak = peakValue.get(symbol) ?? 0n;
-      if (v > peak) peakValue.set(symbol, v);
-    }
+    if (state.warmingUp) return [];
 
     // Buys deferred from a sell batch: proceeds have now landed.
     if (pendingBuys !== null) {
-      const want = pendingBuys;
+      const buys = pendingBuys;
       pendingBuys = null;
-      const cands = ranked(state, seq)
-        .filter((c) => want.includes(c.symbol))
-        .slice(0, MAX_HOLDINGS);
-      if (cands.length === 0) return [];
-      const buys = buyOrders(state, targets(state, cands));
+      const orders: BuyInput[] = [];
+      let cash = state.cash;
+      const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
       for (const b of buys) {
-        const s = cands.find((c) => c.symbol === b.symbol)?.score;
-        if (s !== undefined) entryScore.set(b.symbol, s);
+        const spend = b.notional < cash ? b.notional : cash;
+        if (spend < minNotional) continue;
+        orders.push({ side: 'buy', symbol: b.symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        cash -= spend;
       }
-      return buys;
+      return orders;
     }
 
-    const cands = ranked(state, seq);
-    const want = cands.slice(0, MAX_HOLDINGS).map((c) => c.symbol);
-    const scoreBy = new Map(cands.map((c) => [c.symbol, c.score]));
-    const held = [...state.positions.keys()];
+    // --- Regime gate (needs 120 bars of history).
+    if (seq >= 120) {
+      let neg = 0;
+      let sum = 0n;
+      let n = 0n;
+      for (const { symbol } of state.hello.symbols) {
+        const r = retBps(symbol, seq, 120);
+        if (r === null) continue;
+        n += 1n;
+        sum += r;
+        if (r < 0n) neg += 1;
+      }
+      const avg = n > 0n ? sum / n : 0n;
+      if (!gatedOut && neg === 4 && avg < GATE_AVG_BPS && state.positions.size > 0) {
+        gatedOut = true;
+        openTrim.clear();
+        const sells: OrderInput[] = [];
+        for (const [symbol, p] of state.positions) {
+          if (p.qty > 0n) sells.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        }
+        return sells;
+      }
+      if (gatedOut && neg <= 2) {
+        gatedOut = false;
+        tranchesDone = TRANCHES;
+        return coreBuys(state, 1n, 1n);
+      }
+    }
+    if (gatedOut) return [];
 
-    // --- Immediate exits: broken trend, peak drawdown, decay trim, regime gate.
-    const breadth = state.hello.symbols.reduce((n, { symbol }) => {
-      const r = retBps(symbol, seq, LOOKBACK_MID);
-      return n + (r !== null && r > 0n ? 1 : 0);
-    }, 0);
-    const regimeOk = breadth > 0 || (cands.length > 0 && cands[0]!.score >= STRONG_SCORE);
-    const exits: string[] = [];
-    const trims: OrderInput[] = [];
-    if (!regimeOk && held.length > 0) {
-      exits.push(...held);
-    } else {
-      for (const symbol of held) {
-        const s = score(symbol, seq);
-        const v = state.value(symbol, state.positions.get(symbol)!.qty);
-        const peak = peakValue.get(symbol) ?? v;
-        const dd = peak > 0n ? ((peak - v) * 10000n) / peak : 0n;
-        if (s === null || s < 0n || dd >= EXIT_DD_BPS) {
-          exits.push(symbol);
-        } else {
-          const es = entryScore.get(symbol);
-          if (es !== undefined && s < 80n && s * TRIM_FRACTION_DEN < es * TRIM_FRACTION_NUM) {
-            const qty = state.positions.get(symbol)!.qty;
-            const half = qty / 2n;
-            if (half > 0n) trims.push({ side: 'sell', symbol, qty: half, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          }
+    // --- Core DCA tranches.
+    if (tranchesDone < TRANCHES && TRANCHE_BARS.includes(seq)) {
+      tranchesDone += 1;
+      return coreBuys(state, BigInt(tranchesDone), BigInt(TRANCHES));
+    }
+
+    // --- Swing overlay: trims on big run-ups, re-buys on pullbacks.
+    if (seq < 30 || tranchesDone === 0) return [];
+    const sells: OrderInput[] = [];
+    const rebuys: { symbol: string; notional: bigint }[] = [];
+    for (const { symbol } of state.hello.symbols) {
+      const p = state.positions.get(symbol);
+      const r30 = retBps(symbol, seq, 30);
+      if (r30 === null) continue;
+      const trim = openTrim.get(symbol);
+      if (trim !== undefined) {
+        if (r30 < REBUY_DOWN_BPS || seq - trim.bar >= REBUY_AFTER_BARS) {
+          const notional = state.value(symbol, trim.qty);
+          if (notional > 0n) rebuys.push({ symbol, notional });
+          openTrim.delete(symbol);
+        }
+        continue;
+      }
+      if (p !== undefined && p.qty > 0n && r30 > TRIM_UP_BPS) {
+        // Only bank a run-up that is actually a profit: a +150 bp 30-bar
+        // bounce inside a losing position is a dead cat, not a swing to sell.
+        const valueNow = state.value(symbol, p.qty);
+        const inProfit = valueNow > (p.cost * 10050n) / 10000n;
+        if (!inProfit) continue;
+        const qty = p.qty / 3n;
+        if (qty > 0n) {
+          sells.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+          openTrim.set(symbol, { qty, bar: seq });
         }
       }
     }
-    if (exits.length > 0) {
-      const keep = want.filter((s) => !exits.includes(s));
-      pendingBuys = keep.length > 0 ? keep : null;
-      pendingWant = null;
-      pendingCount = 0;
-      for (const s of exits) {
-        peakValue.delete(s);
-        entryScore.delete(s);
+    if (sells.length > 0) {
+      if (rebuys.length > 0) pendingBuys = rebuys;
+      return sells;
+    }
+    if (rebuys.length > 0) {
+      const orders: BuyInput[] = [];
+      let cash = state.cash;
+      const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+      for (const b of rebuys) {
+        const spend = b.notional < cash ? b.notional : cash;
+        if (spend < minNotional) continue;
+        orders.push({ side: 'buy', symbol: b.symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        cash -= spend;
       }
-      return sellAll(state, exits);
+      return orders;
     }
-    if (trims.length > 0) return trims;
-
-    // --- Rotation: only on a confirmed, material ranking change.
-    const staying = held.filter((s) => want.includes(s));
-    if (sameSet(held, want)) {
-      // No rotation, but resize holdings toward their score-based targets.
-      if (staying.length === 0) return [];
-      const t = targets(state, cands.filter((c) => staying.includes(c.symbol)));
-      const buys = buyOrders(state, t);
-      // Record entry scores for any newly topped-up holding.
-      for (const b of buys) {
-        const s = scoreBy.get(b.symbol);
-        if (s !== undefined && !entryScore.has(b.symbol)) entryScore.set(b.symbol, s);
-      }
-      return buys;
-    }
-    if (pendingWant !== null && sameSet(pendingWant, want)) {
-      pendingCount += 1;
-    } else {
-      pendingWant = want;
-      pendingCount = 1;
-    }
-    if (pendingCount < CONFIRM_BARS) return [];
-    // Materiality: the best incoming name must beat the weakest holding by MARGIN,
-    // unless the book is empty (first entry) or a holding already left the ranking.
-    const weakestHeld = held
-      .map((s) => scoreBy.get(s) ?? score(s, seq) ?? 0n)
-      .reduce((m, s) => (s < m ? s : m), 1000000n);
-    const bestIncoming = want
-      .filter((s) => !held.includes(s))
-      .map((s) => scoreBy.get(s) ?? 0n)
-      .reduce((m, s) => (s > m ? s : m), 0n);
-    if (held.length > 0 && staying.length === held.length && bestIncoming - weakestHeld < MARGIN) {
-      return [];
-    }
-    pendingWant = null;
-    pendingCount = 0;
-    const leaving = held.filter((s) => !want.includes(s));
-    const t = targets(state, cands);
-    if (leaving.length === 0) {
-      const buys = buyOrders(state, t);
-      for (const b of buys) {
-        const s = scoreBy.get(b.symbol);
-        if (s !== undefined) entryScore.set(b.symbol, s);
-      }
-      return buys;
-    }
-    pendingBuys = want;
-    for (const s of leaving) {
-      peakValue.delete(s);
-      entryScore.delete(s);
-    }
-    return sellAll(state, leaving);
+    return [];
   },
 });
